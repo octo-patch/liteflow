@@ -120,6 +120,9 @@ public class OpenAIProviderSpec extends ModelSpec<OpenAIProviderSpec> {
                 contextCustomizer.accept(context);
             }
             ModelCreationContext customized = context.build();
+            if ("minimax".equals(providerId)) {
+                customized = Minimax.applyThinkingOptions(modelName, customized);
+            }
             validateOwnershipComponents(customized);
             rejectCachedOwnedTransport(customized);
 

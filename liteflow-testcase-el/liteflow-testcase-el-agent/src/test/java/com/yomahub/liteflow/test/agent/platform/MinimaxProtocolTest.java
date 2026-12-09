@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import com.yomahub.liteflow.agent.anthropic.AnthropicCompatible;
+import com.yomahub.liteflow.agent.exception.AgentConfigException;
 import com.yomahub.liteflow.agent.model.ModelSpec;
 import com.yomahub.liteflow.agent.openai.Minimax;
 import com.yomahub.liteflow.property.agent.AgentConfig;
@@ -17,6 +18,7 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -71,7 +73,7 @@ class MinimaxProtocolTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"default", "MiniMax-M3", "MiniMax-M2.7", "saved-custom-model"})
+    @ValueSource(strings = {"default", "MiniMax-M4", "MiniMax-M3", "MiniMax-M2.7", "saved-custom-model"})
     void openAiRequestsPreserveDefaultAndExplicitModelIds(String selected) throws Exception {
         capture(false);
         AgentConfig config = new AgentConfig();
@@ -82,33 +84,37 @@ class MinimaxProtocolTest {
         JsonNode body = assertRequest("default".equals(selected) ? FLASH : selected,
                 "/v1/chat/completions", "Bearer fixture-key");
         assertFalse(body.has("service_tier"));
-        assertFalse(body.has("reasoning_split"));
+        assertTrue(body.path("reasoning_split").asBoolean());
         assertNotEquals("disabled", body.path("thinking").path("type").asText());
         assertFalse(body.has("reasoning_effort"));
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"low", "medium", "high", "xhigh", "max"})
-    void flashEffortCrossesTheOpenAiRequestBoundary(String effort) throws Exception {
+    @CsvSource({
+            "MiniMax-M4, low", "MiniMax-M4, medium", "MiniMax-M4, high", "MiniMax-M4, xhigh", "MiniMax-M4, max",
+            "MiniMax-M3.1-Flash, low", "MiniMax-M3.1-Flash, medium", "MiniMax-M3.1-Flash, high",
+            "MiniMax-M3.1-Flash, xhigh", "MiniMax-M3.1-Flash, max"
+    })
+    void adaptiveEffortCrossesTheOpenAiRequestBoundary(String selected, String effort) throws Exception {
         capture(false);
-        model = Minimax.of().apiKey("fixture-key").baseUrl(baseUrl("/v1"))
+        model = Minimax.of(selected).apiKey("fixture-key").baseUrl(baseUrl("/v1"))
                 .enableThinking(true).stream(false).maxTokens(128)
                 .generateOptions(GenerateOptions.builder().reasoningEffort(effort).build())
                 .resolve(new AgentConfig());
         invoke();
-        JsonNode body = assertRequest(FLASH, "/v1/chat/completions", "Bearer fixture-key");
+        JsonNode body = assertRequest(selected, "/v1/chat/completions", "Bearer fixture-key");
         assertEquals(effort, body.path("reasoning_effort").asText());
         assertEquals("adaptive", body.path("thinking").path("type").asText());
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "saved-custom-model"})
+    @ValueSource(strings = {"MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "saved-custom-model"})
     void anthropicRequestsPreserveExplicitModelsAndAdaptiveThinking(String selected) throws Exception {
         capture(true);
         AgentConfig config = new AgentConfig();
         config.getAnthropicCompatible().put("minimax", credential(baseUrl("/anthropic")));
         ModelSpec<?> spec = AnthropicCompatible.custom("minimax", selected).stream(false).maxTokens(128);
-        if (FLASH.equals(selected)) {
+        if (FLASH.equals(selected) || "MiniMax-M4".equals(selected)) {
             spec.additionalBodyParam("thinking", Map.of("type", "adaptive"))
                     .additionalBodyParam("output_config", Map.of("effort", "high"));
         }
@@ -116,12 +122,53 @@ class MinimaxProtocolTest {
         invoke();
         JsonNode body = assertRequest(selected, "/anthropic/v1/messages", "fixture-key");
         assertFalse(body.has("service_tier"));
-        if (FLASH.equals(selected)) {
+        if (FLASH.equals(selected) || "MiniMax-M4".equals(selected)) {
             assertEquals("adaptive", body.path("thinking").path("type").asText());
             assertEquals("high", body.path("output_config").path("effort").asText());
         } else {
             assertFalse(body.has("thinking"));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"MiniMax-M4", FLASH})
+    void alwaysThinkingModelsRejectExplicitDisableBeforeSending(String selected) throws Exception {
+        capture(false);
+        for (boolean customize : new boolean[] {false, true}) {
+            var spec = Minimax.of(selected).apiKey("fixture-key").baseUrl(baseUrl("/v1"));
+            if (customize) {
+                spec.customizeContext(context -> context.enableThinking(false));
+            } else {
+                spec.enableThinking(false);
+            }
+            AgentConfigException failure = assertThrows(AgentConfigException.class,
+                    () -> spec.resolve(new AgentConfig()));
+            assertTrue(failure.getMessage().contains(selected));
+        }
+        assertTrue(requests.isEmpty());
+    }
+
+    @Test
+    void explicitWireEffortOverridesTheTypedM4Default() throws Exception {
+        capture(false);
+        model = Minimax.of("MiniMax-M4").apiKey("fixture-key").baseUrl(baseUrl("/v1"))
+                .stream(false).maxTokens(128).additionalBodyParam("reasoning_effort", "low")
+                .generateOptions(GenerateOptions.builder().reasoningEffort("high").build())
+                .resolve(new AgentConfig());
+        invoke();
+        assertEquals("low", assertRequest("MiniMax-M4", "/v1/chat/completions", "Bearer fixture-key")
+                .path("reasoning_effort").asText());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"MiniMax-M4", FLASH})
+    void adaptiveModelsRejectUnsupportedEffortAndDisabledBodyOptions(String selected) {
+        var spec = Minimax.of(selected).apiKey("fixture-key");
+        assertThrows(AgentConfigException.class, () -> spec
+                .generateOptions(GenerateOptions.builder().reasoningEffort("none").build())
+                .resolve(new AgentConfig()));
+        assertThrows(AgentConfigException.class, () -> Minimax.of(selected).apiKey("fixture-key")
+                .additionalBodyParam("thinking", Map.of("type", "disabled")).resolve(new AgentConfig()));
     }
 
     @ParameterizedTest
